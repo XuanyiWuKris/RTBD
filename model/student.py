@@ -46,6 +46,7 @@ Xuanyi Wu - pytorch implementation
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from .cbam import CBAM 
 
 
 # ============================================================
@@ -129,7 +130,7 @@ class student(nn.Module):
             normType=normType, poolingType=poolingType)
         self.smallcwt = CWT_CNN_Small(C=C, num_classes=num_classes, T=T, S=S)
 
-        # 
+        # dynamically define shape
         self._initialize_fc(C, T, S)
         self.classifier = nn.Linear(self.raw_flatten_dim + self.smallcwt.cwt_flatten_dim, num_classes)
 
@@ -141,6 +142,10 @@ class student(nn.Module):
             x = self.eegnet(raw_dummy)
             # x = self.raw_pool(x)
             self.raw_flatten_dim = x.view(1, -1).shape[1]
+
+    def get_channel_num(self):
+        # modify this to be dynamic
+        return self.eegnet.get_channel_num + self.smallcwt.get_channel_num
 
     def forward(self, raw, cwt):
         raw = raw.unsqueeze(1)
@@ -221,16 +226,29 @@ class EEGNet(nn.Module):
         else:
             self.l1_constraint = None
 
-    def _forward_features(self, x):
-        x = self.conv1(x)
-        x = self.bn1(x)
+        # attention distillation
+        # self.cbam1 = CBAM(F1)
+        # self.cbam2 = CBAM(F2)
 
-        x = self.depthwise(x)
-        x = self.bn2(x)
-        x = self.activation(x)
-        x = self.pool1(x)
+    def get_channel_num(self):
+        # modify this to be dynamic
+        return [4, 8]
+
+    def _forward_features(self, x, is_feat=False):
+        # frequency filter
+        x = self.conv1(x)
+        x1 = self.bn1(x)
+
+        # spatial filter
+        x2 = self.depthwise(x1)
+        x2 = self.bn2(x2)
+        x2 = self.activation(x2)
+
+        # downsampling
+        x = self.pool1(x2)
         x = self.dropout(x)
 
+        # mixing feature maps & temporal filter
         x = self.separable(x)
         x = self.bn3(x)
         x = self.activation(x)
@@ -238,7 +256,13 @@ class EEGNet(nn.Module):
         x = self.dropout(x)
 
         x = torch.flatten(x, 1)
-        return x
+
+        if is_feat:
+            x1 = self.cbam1(x1)
+            x2 = self.cbam2(x2)
+            return [x1, x2], x
+        else:
+            return x
 
     def forward(self, x):
         return self._forward_features(x)
@@ -249,14 +273,19 @@ class EEGNet(nn.Module):
 
 
 class CWT_CNN_Small(nn.Module):
-    def __init__(self, C=22, num_classes=4, T=32, S=None):
+    def __init__(self, C=22, num_classes=4, T=32, S=None, dropout=0.1):
         super().__init__()
         self.conv1 = SeparableConv2d(C, 15, (3,3), padding=(1,1))
         self.conv2 = SeparableConv2d(15, 8, (3,3), padding=(1,1))
         self.pool = nn.MaxPool2d(2)
         self.global_pool = nn.AdaptiveAvgPool2d(1)
+        self.cwt_dropout = nn.Dropout(dropout)
         self._initialize_fc(C, T, S)      
         # self.fc = nn.Linear(self.cwt_flatten_dim, num_classes)  
+
+        # attention distillation
+        self.cbam1 = CBAM(15)
+        self.cbam2 = CBAM(8)
 
     def _initialize_fc(self, C, T, S):
         with torch.no_grad():
@@ -268,13 +297,25 @@ class CWT_CNN_Small(nn.Module):
             y = self.global_pool(y)
             # y = self.cwt_pool(y)
             self.cwt_flatten_dim = y.view(1, -1).shape[1]
+
+    def get_channel_num(self):
+        return [15,8]
     
-    def forward(self, x):
-        x = F.elu(self.conv1(x)); x = self.pool(x)
-        x = F.elu(self.conv2(x)); x = self.pool(x)
+    def forward(self, x, is_feat=False):
+        x1 = F.elu(self.conv1(x)) 
+        x1 = self.pool(x1)
+        x2 = F.elu(self.conv2(x1))
+        x2 = self.pool(x2)
         # x = F.elu(self.conv3(x))
-        x = self.global_pool(x).view(x.size(0), -1)
-        return x
+        x2 = self.cwt_dropout(x2)
+        x = self.global_pool(x2).view(x2.size(0), -1)
+
+        if is_feat:
+            x1 = self.cbam1(x1)
+            x2 = self.cbam2(x2)
+            return [x1, x2], x
+        else:
+            return x
 
 
 # ============================================================

@@ -4,7 +4,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
+from cbam import CBAM 
 
 class CWT_CNN(nn.Module):
     """
@@ -47,13 +47,22 @@ class CWT_CNN(nn.Module):
         self.raw_conv2 = nn.Conv2d(
             in_channels=32,
             out_channels=64,
-            kernel_size=(9, 1),
+            kernel_size=(10, 1),
             stride=(2, 1),
             padding=(4, 0)
         )
         self.raw_bn2 = nn.BatchNorm2d(64)
 
-        # self.raw_pool = nn.MaxPool2d((1, 4))
+        self.raw_conv3 = nn.Conv2d(
+            in_channels=64,
+            out_channels=128,
+            kernel_size=(11, 1),
+            stride=(1, 1),
+            padding=(0, 0)
+        )
+        self.raw_bn3 = nn.BatchNorm2d(128)
+
+        self.raw_pool = nn.MaxPool2d((1, 4))
         self.raw_dropout = nn.Dropout(dropout)
 
         # ======================================================
@@ -95,6 +104,12 @@ class CWT_CNN(nn.Module):
 
         self.dropout = nn.Dropout(dropout)
 
+        # attention distillation
+        self.cbam_raw1 = CBAM(32)
+        self.cbam_raw2 = CBAM(128)
+        self.cbam_cwt1 = CBAM(32)
+        self.cbam_cwt2 = CBAM(64)
+
     def _initialize_fc(self, C, T, S):
         with torch.no_grad():
 
@@ -103,6 +118,7 @@ class CWT_CNN(nn.Module):
             x = F.elu(self.raw_bn1(self.raw_conv1(raw_dummy)))
             x = F.elu(self.raw_bn2(self.raw_conv2(x)))
             # x = self.raw_pool(x)
+            x = F.elu(self.raw_bn3(self.raw_conv3(x)))
             self.raw_flatten_dim = x.view(1, -1).shape[1]
 
             # CWT branch dummy
@@ -112,39 +128,56 @@ class CWT_CNN(nn.Module):
             y = F.elu(self.cwt_bn2(self.cwt_conv2(y)))
             # y = self.cwt_pool(y)
             self.cwt_flatten_dim = y.view(1, -1).shape[1]
+    
+    def get_channel_num(self):
+        # modify this to be dynamic
+        return [32, 128, 32, 64]
 
-    def forward(self, raw_x, cwt_x):
+    def forward(self, raw_x, cwt_x, is_feat=False):
         
         # =========================
         # Raw EEG branch
         # =========================
         raw_x = raw_x.unsqueeze(1)
-        x = F.elu(self.raw_bn1(self.raw_conv1(raw_x)))
-        x = F.elu(self.raw_bn2(self.raw_conv2(x)))
+        # frequency filter
+        raw_x1 = F.elu(self.raw_bn1(self.raw_conv1(raw_x)))
+        # spatial filter
+        raw_x2 = F.elu(self.raw_bn2(self.raw_conv2(raw_x1)))
         # x = self.raw_pool(x)
-        x = self.raw_dropout(x)
-        x = torch.flatten(x, start_dim=1)
+        raw_x2 = self.raw_dropout(raw_x2)
+        # additional spatial filter - increase dimension of span - merge channels
+        raw_x2 = F.elu(self.raw_bn3(self.raw_conv3(raw_x2)))
+        # additional maxpooling - adding (loca) invariance and fit to EEGNet's shape
+        raw_x2 = self.raw_pool(raw_x2)
+        raw_out = torch.flatten(raw_x2, start_dim=1)
 
         # =========================
         # CWT branch
         # =========================
-        y = F.elu(self.cwt_bn1(self.cwt_conv1(cwt_x)))
+        cwt_x1 = F.elu(self.cwt_bn1(self.cwt_conv1(cwt_x)))
         # y = self.cwt_pool(y)
-        y = F.elu(self.cwt_bn2(self.cwt_conv2(y)))
+        cwt_x2 = F.elu(self.cwt_bn2(self.cwt_conv2(cwt_x1)))
         # y = self.cwt_pool(y)
-        y = self.cwt_dropout(y)
-        y = torch.flatten(y, start_dim=1)
+        cwt_x2 = self.cwt_dropout(cwt_x2)
+        cwt_out = torch.flatten(cwt_x2, start_dim=1)
 
         # =========================
         # Fusion
         # =========================
-        fused = torch.cat((x, y), dim=1)
+        fused = torch.cat((raw_out, cwt_out), dim=1)
 
         fused = F.relu(self.fc1(fused))
         fused = self.dropout(fused)
         out = self.fc2(fused)
 
-        return F.softmax(out, dim=1)
+        if is_feat:
+                raw_x1 = self.cbam_raw1(raw_x1)
+                raw_x2 = self.cbam_raw1(raw_x2)
+                cwt_x1 = self.cbam_raw1(cwt_x1)
+                cwt_x2 = self.cbam_raw1(cwt_x2)
+                return  [raw_x1, raw_x2, cwt_x1, cwt_x2], F.softmax(out, dim=1)
+        else:
+            return F.softmax(out, dim=1)
 
 # ----------------------------------------------------------
 # Factory builder
